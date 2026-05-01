@@ -1,0 +1,651 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Autobahn Pro - Full Graphics & Physics</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;}
+body{overflow:hidden;background:#000;font-family:Arial,sans-serif;}
+canvas{display:block;position:absolute;top:0;left:0;}
+#ui{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;z-index:20;}
+ 
+.spd-box{position:absolute;top:14px;left:14px;background:rgba(0,0,0,.8);border:2px solid #FFD700;border-radius:12px;padding:12px 16px;min-width:130px;}
+.spd-num{font-size:42px;color:#FFD700;font-weight:bold;text-align:center;font-family:'Courier New',monospace;}
+.spd-bar{height:8px;background:#222;border-radius:4px;border:1px solid #FFD700;overflow:hidden;margin-top:5px;}
+.spd-fill{height:100%;background:linear-gradient(90deg,#0f0,#FFD700,#f44);width:0%;}
+ 
+.timer-box{position:absolute;top:14px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,.8);border:2px solid #FFD700;border-radius:10px;padding:10px 24px;}
+.timer-val{font-size:30px;color:#FFD700;font-weight:bold;font-family:'Courier New',monospace;}
+ 
+.info-box{position:absolute;top:14px;right:14px;background:rgba(0,0,0,.8);border:2px solid #FFD700;border-radius:10px;padding:10px 14px;text-align:right;}
+.info-line{font-size:14px;color:#FFD700;font-weight:bold;font-family:'Courier New',monospace;}
+ 
+.screen{position:absolute;width:100%;height:100%;background:rgba(0,0,0,.9);display:flex;justify-content:center;align-items:center;z-index:50;}
+.sbox{text-align:center;background:rgba(0,0,0,.8);padding:40px;border-radius:20px;border:3px solid #FFD700;}
+.gbtn{margin-top:20px;padding:12px 40px;font-size:18px;background:#FFD700;color:#000;border:none;border-radius:10px;cursor:pointer;font-weight:bold;}
+</style>
+</head>
+<body>
+ 
+<canvas id="c"></canvas>
+ 
+<div id="ui">
+  <div class="spd-box">
+    <div class="spd-num" id="spd">0</div>
+    <div class="spd-bar"><div class="spd-fill" id="spd-fill"></div></div>
+  </div>
+  <div class="timer-box"><div class="timer-val" id="timer">00:00</div></div>
+  <div class="info-box">
+    <div class="info-line" id="dist-disp">0 m</div>
+    <div class="info-line" id="score-disp">0 pt</div>
+  </div>
+</div>
+ 
+<div class="screen" id="start-scr">
+  <div class="sbox">
+    <h1 style="color:#FFD700; font-size:50px;">AUTOBAHN</h1>
+    <p style="color:#FFA500;">🌅 To'liq manzara va Real fizika</p>
+    <button class="gbtn" id="start-btn">POYGANING BOSHLASH</button>
+  </div>
+</div>
+ 
+<div class="screen" id="over-scr" style="display:none">
+  <div class="sbox">
+    <h2 style="color:#f44; font-size:40px;">💥 TO'QNASHUV!</h2>
+    <p style="color:#fff; margin:10px 0;">Natija: <span id="f-score">0</span> pt</p>
+    <button class="gbtn" id="restart-btn">QAYTA URINISH</button>
+  </div>
+</div>
+ 
+<script>
+'use strict';
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H;
+ 
+function resize() {
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = W; canvas.height = H;
+}
+window.addEventListener('resize', resize);
+resize();
+ 
+// ── KONSTANTALAR ─────────────────────────────────────────────────────
+const HOR=0.50, LANES=3; // Kamera tepadan qaraganga o'xshaydi - yo'l keng va katta ko'rinadi
+const ENGINE_POWER = 8000, BRAKE_POWER = 16000, MASS = 1500, DRAG = 0.018, ROLLING = 3.0;
+const MAX_SPEED = 280;
+ 
+// ── KOORDINATA FUNKSIYALARI ──────────────────────────────────────────
+// Yo'l juda uzun cho'zilgan perspektiva - gorizontda juda tor
+const h2 = () => H * HOR;
+const rL = (z) => W * (0.35 + (0.15 - 0.35) * z);  // Horizon: 35%, Bottom: 15% (me'yoriy kenglik)
+const rR = (z) => W * (0.65 + (0.85 - 0.65) * z);  // Horizon: 65%, Bottom: 85%
+const rY = (z) => h2() + (H - h2()) * z;
+const rW = (z) => rR(z) - rL(z);
+const lX = (l, z) => rL(z) + rW(z) * (l + 0.5) / LANES;
+ 
+// ── HOLAT ────────────────────────────────────────────────────────────
+let speed=0, playerLane=1, distance=0, score=0, carRot=0;
+let roadScroll=0, treeScroll=0, gameTime=0, running=false, lastTS=null;
+let traffic = [], keys = {};
+let audioCtx = null, engineOsc = null, engineGain = null;
+let carShakeX = 0, carShakeY = 0;
+ 
+window.addEventListener('keydown', e => keys[e.code] = true);
+window.addEventListener('keyup', e => keys[e.code] = false);
+ 
+// ── VIZUAL ELEMENTLAR ────────────────────────────────────────────────
+function drawSky() {
+    const g=ctx.createLinearGradient(0,0,0,h2());
+    g.addColorStop(0,'#0d0525');
+    g.addColorStop(0.2,'#2e1060');
+    g.addColorStop(0.5,'#b03a0a');
+    g.addColorStop(0.8,'#f08010');
+    g.addColorStop(1,'#fcc84a');
+    ctx.fillStyle=g; ctx.fillRect(0,0,W,h2());
+    // Sun
+    const sx=W*.78,sy=h2()*.54,sr=50;
+    const sg=ctx.createRadialGradient(sx,sy,0,sx,sy,sr);
+    sg.addColorStop(0,'#fffff0'); sg.addColorStop(.4,'#FFD700'); sg.addColorStop(1,'rgba(255,140,0,0)');
+    ctx.fillStyle=sg; ctx.beginPath(); ctx.arc(sx,sy,sr,0,Math.PI*2); ctx.fill();
+    const sg2=ctx.createRadialGradient(sx,sy,sr*.4,sx,sy,sr*3.5);
+    sg2.addColorStop(0,'rgba(255,200,0,.14)'); sg2.addColorStop(1,'rgba(255,140,0,0)');
+    ctx.fillStyle=sg2; ctx.beginPath(); ctx.arc(sx,sy,sr*3.5,0,Math.PI*2); ctx.fill();
+}
+ 
+function drawMountains() {
+    ctx.fillStyle='#1e1048';
+    ctx.beginPath(); ctx.moveTo(0,h2());
+    [0,.07,.14,.22,.31,.40,.48,.57,.66,.75,.83,.91,1].forEach((x,i)=>
+        ctx.lineTo(W*x, h2()*[.82,.70,.78,.58,.72,.55,.65,.52,.68,.58,.74,.63,.79][i]));
+    ctx.lineTo(W,h2()); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#130c30';
+    ctx.beginPath(); ctx.moveTo(0,h2());
+    [0,.06,.12,.20,.28,.36,.44,.52,.60,.68,.76,.85,.93,1].forEach((x,i)=>
+        ctx.lineTo(W*x, h2()*[.90,.77,.83,.65,.78,.60,.72,.60,.70,.64,.80,.66,.76,.84][i]));
+    ctx.lineTo(W,h2()); ctx.closePath(); ctx.fill();
+}
+ 
+function drawGrass() {
+    const gl=ctx.createLinearGradient(0,h2(),rL(1),H);
+    gl.addColorStop(0,'#1c3d08'); gl.addColorStop(1,'#0d2204');
+    ctx.fillStyle=gl;
+    ctx.beginPath();
+    ctx.moveTo(rL(0),h2());
+    ctx.lineTo(0,h2()); ctx.lineTo(0,H); ctx.lineTo(rL(1),H);
+    ctx.closePath(); ctx.fill();
+    const gr=ctx.createLinearGradient(rR(1),H,W,h2());
+    gr.addColorStop(0,'#0d2204'); gr.addColorStop(1,'#1c3d08');
+    ctx.fillStyle=gr;
+    ctx.beginPath();
+    ctx.moveTo(rR(0),h2());
+    ctx.lineTo(W,h2()); ctx.lineTo(W,H); ctx.lineTo(rR(1),H);
+    ctx.closePath(); ctx.fill();
+}
+ 
+function drawTrees() {
+    const COUNT=20;
+    treeScroll+=speed*0.0005;
+    for (let i=0;i<COUNT;i++) {
+        const z=(i+0.5)/COUNT;
+        const y=rY(z);
+        const scl=0.15+0.85*z;
+        const tH=88*scl, tW=30*scl;
+        const xOffset=Math.sin(treeScroll+i)*10;
+        const roadL=rL(z);
+        const availL=roadL;
+        if (availL>tW*1.5) {
+            const xFrac=i%3===0?0.80:i%3===1?0.50:0.22;
+            drawOneTree(availL*xFrac+xOffset, y, tW, tH);
+        }
+        const roadR=rR(z);
+        const availR=W-roadR;
+        if (availR>tW*1.5) {
+            const xFrac=i%3===0?0.20:i%3===1?0.50:0.78;
+            drawOneTree(roadR+availR*xFrac-xOffset, y, tW, tH);
+        }
+    }
+}
+ 
+function drawOneTree(tx, ty, tW, tH) {
+    ctx.fillStyle='rgba(0,0,0,0.14)';
+    ctx.beginPath(); ctx.ellipse(tx,ty,tW*.4,tH*.03,0,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='#3a2000';
+    ctx.fillRect(tx-tW*.09, ty-tH*.38, tW*.18, tH*.40);
+    const layers=[
+        {yFrac:0.28, xScale:0.72, color:'#0a4a08'},
+        {yFrac:0.58, xScale:0.62, color:'#0c5a0a'},
+        {yFrac:1.00, xScale:0.50, color:'#0f6a0c'},
+    ];
+    layers.forEach(l=>{
+        ctx.fillStyle=l.color;
+        ctx.beginPath();
+        ctx.moveTo(tx, ty-tH*l.yFrac);
+        ctx.lineTo(tx-tW*l.xScale, ty-tH*(l.yFrac-.30));
+        ctx.lineTo(tx+tW*l.xScale, ty-tH*(l.yFrac-.30));
+        ctx.closePath(); ctx.fill();
+    });
+    ctx.fillStyle='rgba(255,255,180,.07)';
+    ctx.beginPath();
+    ctx.moveTo(tx+tW*.06,ty-tH);
+    ctx.lineTo(tx+tW*.32,ty-tH*.72);
+    ctx.lineTo(tx+tW*.06,ty-tH*.52);
+    ctx.closePath(); ctx.fill();
+}
+ 
+function drawRoad() {
+    const rg=ctx.createLinearGradient(0,h2(),0,H);
+    rg.addColorStop(0,'#1e1e1e'); rg.addColorStop(1,'#282828');
+    ctx.fillStyle=rg;
+    ctx.beginPath();
+    ctx.moveTo(rL(0),h2()); ctx.lineTo(rR(0),h2());
+    ctx.lineTo(rR(1),H); ctx.lineTo(rL(1),H);
+    ctx.closePath(); ctx.fill();
+ 
+    // Yellow borders
+    ctx.strokeStyle='#FFD700'; ctx.lineWidth=3; ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(rL(0),h2());  ctx.lineTo(rL(1),H);  ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(rR(0),h2()); ctx.lineTo(rR(1),H); ctx.stroke();
+ 
+    // White dashes - fixed to not go into sky
+    const NSEG=20, DFRAC=0.38, scroll=(roadScroll*.15)%1;
+    for (let lane=1;lane<LANES;lane++) {
+        const f=lane/LANES;
+        for (let s=0;s<NSEG;s++) {
+            let t0=((s/NSEG)+scroll)%1;
+            let t1=t0+DFRAC/NSEG;
+            if (t1>1) t1=1;
+            if (t1<=t0) continue;
+            if (t0 < 0.05) continue;
+            ctx.strokeStyle=`rgba(255,255,255,${.5+t0*.4})`;
+            ctx.lineWidth=1.5+t0*5; ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(rL(t0)+rW(t0)*f, rY(t0));
+            ctx.lineTo(rL(t1)+rW(t1)*f, rY(t1));
+            ctx.stroke();
+        }
+    }
+}
+ 
+function drawCar(cx, cy, w, h, color, braking, isTraffic=false) {
+    ctx.save(); ctx.translate(cx,cy);
+    
+    // Enhanced shadow
+    ctx.fillStyle='rgba(0,0,0,.4)';
+    ctx.beginPath(); ctx.ellipse(0,h*.48,w*.58,h*.07,0,0,Math.PI*2); ctx.fill();
+    
+    // Main body - sleek sports car shape
+    ctx.fillStyle=color;
+    ctx.beginPath();
+    ctx.moveTo(-w*.45, h*.2);
+    ctx.lineTo(w*.45, h*.2);
+    ctx.quadraticCurveTo(w*.48, 0, w*.4, -h*.15);
+    ctx.lineTo(w*.3, -h*.25);
+    ctx.lineTo(w*.25, -h*.5);
+    ctx.lineTo(w*.35, -h*.1);
+    ctx.lineTo(w*.45, h*.2);
+    ctx.quadraticCurveTo(w*.48, h*.45, w*.38, h*.48);
+    ctx.lineTo(-w*.38, h*.48);
+    ctx.quadraticCurveTo(-w*.48, h*.45, -w*.45, h*.2);
+    ctx.lineTo(-w*.4, -h*.15);
+    ctx.lineTo(-w*.3, -h*.25);
+    ctx.lineTo(-w*.25, -h*.5);
+    ctx.lineTo(-w*.35, -h*.1);
+    ctx.closePath();
+    ctx.fill();
+    
+    // Darker shade on bottom half for 3D depth
+    ctx.fillStyle=`rgba(0,0,0,0.15)`;
+    ctx.beginPath();
+    ctx.moveTo(-w*.45, h*.2);
+    ctx.lineTo(w*.45, h*.2);
+    ctx.quadraticCurveTo(w*.48, h*.45, w*.38, h*.48);
+    ctx.lineTo(-w*.38, h*.48);
+    ctx.quadraticCurveTo(-w*.48, h*.45, -w*.45, h*.2);
+    ctx.closePath();
+    ctx.fill();
+    
+    // Body highlight
+    const hl=ctx.createLinearGradient(-w/2,-h/2,w*.3,-h/2);
+    hl.addColorStop(0,'rgba(255,255,255,.35)'); hl.addColorStop(1,'rgba(255,255,255,0)');
+    ctx.fillStyle=hl;
+    ctx.beginPath();
+    ctx.moveTo(-w*.45, h*.1);
+    ctx.lineTo(w*.45, h*.1);
+    ctx.quadraticCurveTo(w*.48, -0.05, w*.38, -h*.2);
+    ctx.lineTo(-w*.38, -h*.2);
+    ctx.quadraticCurveTo(-w*.48, -0.05, -w*.45, h*.1);
+    ctx.fill();
+    
+    // Hood scoop
+    ctx.fillStyle='rgba(0,0,0,.35)';
+    ctx.beginPath();
+    ctx.moveTo(-w*.2, -h*.25);
+    ctx.lineTo(w*.2, -h*.25);
+    ctx.lineTo(w*.15, -h*.32);
+    ctx.lineTo(-w*.15, -h*.32);
+    ctx.closePath();
+    ctx.fill();
+    
+    // Windshield - make it always visible
+    ctx.fillStyle=isTraffic ? 'rgba(80,160,200,.6)' : 'rgba(100,180,220,.85)';
+    ctx.beginPath();
+    ctx.moveTo(-w*.28, -h*.28);
+    ctx.lineTo(w*.28, -h*.28);
+    ctx.lineTo(w*.24, -h*.48);
+    ctx.lineTo(-w*.24, -h*.48);
+    ctx.fill();
+    
+    // Dark interior cabin
+    ctx.fillStyle='rgba(20,20,20,.8)';
+    ctx.beginPath();
+    ctx.moveTo(-w*.22, -h*.30);
+    ctx.lineTo(w*.22, -h*.30);
+    ctx.lineTo(w*.20, -h*.45);
+    ctx.lineTo(-w*.20, -h*.45);
+    ctx.closePath();
+    ctx.fill();
+    
+    // Windshield reflection (only for player car if not traffic)
+    if (!isTraffic) {
+        ctx.fillStyle='rgba(255,255,255,.3)';
+        ctx.beginPath();
+        ctx.moveTo(-w*.22, -h*.30);
+        ctx.lineTo(-w*.1, -h*.30);
+        ctx.lineTo(-w*.08, -h*.45);
+        ctx.lineTo(-w*.18, -h*.45);
+        ctx.fill();
+    }
+    
+    // Side windows
+    ctx.fillStyle='rgba(60,140,180,.7)';
+    ctx.beginPath();
+    ctx.moveTo(-w*.3, -h*.25);
+    ctx.lineTo(-w*.25, -h*.48);
+    ctx.lineTo(-w*.15, -h*.48);
+    ctx.lineTo(-w*.18, -h*.25);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(w*.3, -h*.25);
+    ctx.lineTo(w*.25, -h*.48);
+    ctx.lineTo(w*.15, -h*.48);
+    ctx.lineTo(w*.18, -h*.25);
+    ctx.fill();
+    
+    // Side mirrors
+    ctx.fillStyle='#333';
+    ctx.beginPath();
+    ctx.ellipse(-w*.48, -h*.28, w*.06, h*.04, -0.3, 0, Math.PI*2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(w*.48, -h*.28, w*.06, h*.04, 0.3, 0, Math.PI*2);
+    ctx.fill();
+    
+    // Racing stripe (only for player car)
+    if (!isTraffic) {
+        ctx.fillStyle='rgba(255,255,255,.9)';
+        ctx.fillRect(-w*.08, -h*.5, w*.16, h*.98);
+    }
+    
+    // Wheels - ALWAYS VISIBLE
+    [[-w*.42,-h*.12],[w*.42,-h*.12],[-w*.42,h*.32],[w*.42,h*.32]].forEach(([wx,wy])=>{
+        // Outer tire
+        ctx.fillStyle='#0a0a0a'; 
+        ctx.beginPath(); ctx.ellipse(wx,wy,w*.14,w*.2,0,0,Math.PI*2); ctx.fill();
+        // Tire wall
+        ctx.fillStyle='#1a1a1a'; 
+        ctx.beginPath(); ctx.ellipse(wx,wy,w*.11,w*.17,0,0,Math.PI*2); ctx.fill();
+        // Rim
+        ctx.fillStyle='#3a3a3a'; 
+        ctx.beginPath(); ctx.ellipse(wx,wy,w*.08,w*.12,0,0,Math.PI*2); ctx.fill();
+        // Center cap
+        ctx.fillStyle='#5a5a5a';
+        ctx.beginPath(); ctx.arc(wx,wy,w*.04,0,Math.PI*2); ctx.fill();
+        // Wheel spokes - simpler for performance
+        if (!isTraffic) {
+            ctx.strokeStyle='#777';
+            ctx.lineWidth=1;
+            for(let i=0;i<5;i++){
+                ctx.beginPath();
+                ctx.moveTo(wx,wy);
+                ctx.lineTo(wx+Math.cos(i*Math.PI*2/5)*w*.06,wy+Math.sin(i*Math.PI*2/5)*w*.06);
+                ctx.stroke();
+            }
+        }
+    });
+    
+    // Rear spoiler (only for player car)
+    if (!isTraffic) {
+        ctx.fillStyle=color;
+        ctx.beginPath();
+        ctx.moveTo(-w*.38, -h*.5);
+        ctx.lineTo(-w*.42, -h*.58);
+        ctx.lineTo(w*.42, -h*.58);
+        ctx.lineTo(w*.38, -h*.5);
+        ctx.closePath();
+        ctx.fill();
+    }
+    
+    // Taillights - ALWAYS VISIBLE
+    ctx.fillStyle=braking?'#FF4444':'#BB2222';
+    if (braking){ ctx.shadowColor='#FF0000'; ctx.shadowBlur=8; }
+    ctx.fillRect(-w*.40, h*.38, w*.80, h*.05);
+    ctx.shadowBlur=0;
+    
+    // Headlights - ALWAYS VISIBLE, more prominent
+    ctx.fillStyle='#FFFF99';
+    ctx.shadowColor='#FFFF66'; ctx.shadowBlur=4;
+    ctx.beginPath(); ctx.ellipse(-w*.35, -h*.12, w*.08, h*.05, 0, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(w*.35, -h*.12, w*.08, h*.05, 0, 0, Math.PI*2); ctx.fill();
+    ctx.shadowBlur=0;
+    
+    // Front air intakes
+    ctx.fillStyle='#0a0a0a';
+    ctx.fillRect(-w*.35, -h*.04, w*.12, h*.06);
+    ctx.fillRect(w*.23, -h*.04, w*.12, h*.06);
+    
+    // Door lines for reality
+    ctx.strokeStyle='rgba(0,0,0,.3)';
+    ctx.lineWidth=0.5;
+    ctx.beginPath();
+    ctx.moveTo(0, -h*.15);
+    ctx.lineTo(0, h*.35);
+    ctx.stroke();
+    
+    ctx.restore();
+}
+ 
+// ── FIZIKA VA LOGIKA ─────────────────────────────────────────────────
+function update(dt) {
+    const gas = keys['ArrowUp'] || keys['KeyW'];
+    const brk = keys['ArrowDown'] || keys['KeyS'];
+    const lft = keys['ArrowLeft'] || keys['KeyA'];
+    const rgt = keys['ArrowRight'] || keys['KeyD'];
+ 
+    // Newton fizikasi
+    let force = gas ? ENGINE_POWER : (brk ? -BRAKE_POWER : 0);
+    let resistance = (speed * ROLLING) + (0.5 * DRAG * speed * Math.abs(speed));
+    let accel = (force - resistance) / MASS;
+    
+    speed += accel * dt * 100;
+    if (speed < 0) speed = 0;
+    if (speed > MAX_SPEED) speed = MAX_SPEED;
+ 
+    // Burilish - silliq va og'ir (realistik)
+    if (speed > 1) {
+        const turnInput = (lft ? -1 : rgt ? 1 : 0);
+        const turnSpeed = (0.7 - (speed / MAX_SPEED) * 0.2) * dt * 2.5; // Silliq burilish
+        
+        if (turnInput !== 0) {
+            playerLane += turnInput * turnSpeed;
+            carRot = Math.max(-8, Math.min(8, carRot + turnInput * 50 * dt));
+        } else {
+            carRot *= (1 - 3 * dt); // Silliq tiklanish
+            if (Math.abs(carRot) < 0.5) carRot = 0;
+        }
+    }
+ 
+    playerLane = Math.max(0.05, Math.min(playerLane, LANES - 1.05));
+    roadScroll += speed * dt;
+    distance += speed * dt * 0.5;
+    score += (speed / 10) * dt;
+ 
+    // Traffic - fizik harakat bilan
+    if (Math.random() < 0.025 && speed > 20) {
+        if (traffic.length < 4) { // Kamroq moshina
+            const colors = ['#2255CC','#22AA44','#BB9900','#AA3311','#7733AA','#117788','#CC2244','#336622'];
+            const startLane = Math.floor(Math.random()*LANES);
+            const willChangeLane = Math.random() < 0.2; // 20% = 1/5
+            traffic.push({
+                lane: startLane,
+                targetLane: startLane,
+                laneChangeProgress: 0,
+                z: 0.01,
+                speed: 20 + Math.random() * 40, // 20-60 km/h tezlik
+                targetSpeed: 30 + Math.random() * 50, // Maqsad tezlik
+                maxSpeed: 40 + Math.random() * 80, // 40-120 km/h maksimal (ko'proq farq)
+                accel: 15 + Math.random() * 25, // Tezlanish kuchi
+                brake: 30 + Math.random() * 20, // Tormoz kuchi
+                color: colors[Math.floor(Math.random()*colors.length)],
+                willChangeLane: willChangeLane,
+                laneChangeTimer: willChangeLane ? (30 + Math.random() * 60) : 0 // 0.5-1.5s dan keyin
+            });
+        }
+    }
+    traffic.forEach(c => {
+        // Lane change - 1/5 moshina yo'lini o'zgartiradi
+        if (c.willChangeLane && c.z > 0.3 && c.z < 0.7) {
+            c.laneChangeTimer -= dt;
+            if (c.laneChangeTimer <= 0 && c.laneChangeProgress === 0) {
+                // Yangi yo'lni tanlash (o'zidan farqli)
+                let newLane = Math.floor(Math.random() * LANES);
+                while (newLane === c.lane) {
+                    newLane = Math.floor(Math.random() * LANES);
+                }
+                c.targetLane = newLane;
+                c.laneChangeProgress = 0.01;
+            }
+        }
+        
+        // Yo'l o'zgarishi silliq bo'lishi uchun
+        if (c.laneChangeProgress > 0) {
+            c.laneChangeProgress += dt * 1.5; // 0.67 soniyada o'zgaradi
+            const t = Math.min(c.laneChangeProgress, 1);
+            // Silliq interpolation
+            c.lane = c.lane + (c.targetLane - c.lane) * (t * t * (3 - 2 * t)); // Smooth step
+            if (c.laneChangeProgress >= 1) {
+                c.lane = c.targetLane;
+                c.laneChangeProgress = 0;
+            }
+        }
+        
+        // Fizik harakat - realistik tezlanish va tormozlash
+        // Moshina oldinda boshqa moshina bormi?
+        let carInFront = false;
+        let distToFront = 999;
+        traffic.forEach(other => {
+            if (other !== c && other.lane === Math.round(c.lane) && other.z > c.z) {
+                const dist = other.z - c.z;
+                if (dist < distToFront) {
+                    distToFront = dist;
+                    carInFront = dist < 0.15; // 0.15 z masofa = yaqin
+                }
+            }
+        });
+        
+        // Tezlikni yangilash
+        if (carInFront) {
+            // Tormozlash
+            c.speed = Math.max(c.speed - c.brake * dt, 0);
+        } else if (c.speed < c.targetSpeed) {
+            // Tezlanish
+            c.speed = Math.min(c.speed + c.accel * dt, c.maxSpeed);
+        } else {
+            // Inersiya - sekin sekin tezlikni target ga yaqinlashtirish
+            c.speed += (c.targetSpeed - c.speed) * 0.1 * dt;
+        }
+        
+        // Tezlikka qarab z o'zgaradi
+        c.z += (c.speed * 0.00012) * dt * 60;
+        
+        // To'qnashuv (kichikroq zona)
+        if (c.z > 0.94 && c.z < 0.97 && Math.abs(c.lane - playerLane) < 0.2) {
+            running = false; endGame();
+        }
+    });
+    traffic = traffic.filter(c => c.z < 1.1);
+ 
+    // UI
+    document.getElementById('spd').textContent = Math.round(speed);
+    document.getElementById('spd-fill').style.width = (speed/MAX_SPEED*100)+'%';
+    document.getElementById('dist-disp').textContent = Math.round(distance) + " m";
+    document.getElementById('score-disp').textContent = Math.round(score) + " pt";
+    updateEngineSound();
+}
+ 
+function initEngineSound() {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    engineOsc = audioCtx.createOscillator();
+    engineGain = audioCtx.createGain();
+    engineOsc.type = 'triangle'; // Yumshoq, yoqimli ovoz
+    engineOsc.frequency.value = 40;
+    engineGain.gain.value = 0;
+    engineOsc.connect(engineGain);
+    engineGain.connect(audioCtx.destination);
+    engineOsc.start();
+}
+ 
+function updateEngineSound() {
+    if (!engineOsc || !engineGain) return;
+    const baseFreq = 35 + speed * 2.0; // Pastroq, yoqimli ovoz
+    engineOsc.frequency.setTargetAtTime(baseFreq, audioCtx.currentTime, 0.15);
+    const volume = 0.03 + (speed / MAX_SPEED) * 0.08; // Kamroq baland
+    engineGain.gain.setTargetAtTime(volume, audioCtx.currentTime, 0.1);
+}
+ 
+function playCrashSound() {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(150, audioCtx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(30, audioCtx.currentTime + 0.5);
+    gain.gain.setValueAtTime(0.4, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.5);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + 0.5);
+}
+ 
+function endGame() {
+    playCrashSound();
+    document.getElementById('over-scr').style.display = 'flex';
+    document.getElementById('f-score').textContent = Math.round(score);
+}
+ 
+function loop(ts) {
+    if (!running) return;
+    const dt = Math.min((ts - (lastTS || ts)) / 1000, 0.05);
+    lastTS = ts; gameTime += dt;
+    
+    update(dt);
+    
+    ctx.clearRect(0,0,W,H);
+    drawSky();
+    drawMountains();
+    drawGrass();
+    drawRoad();
+    drawTrees();
+    
+    // Traffic moshinalar - uzoqdan ko'rinadi
+    traffic.sort((a,b) => a.z - b.z);
+    traffic.forEach(c => {
+        if (c.z < 0.005) return;
+        const cx = lX(c.lane, c.z), cy = rY(c.z);
+        const scale = 0.08 + c.z * 0.72;
+        const cw = rW(c.z)/LANES*0.38*scale, ch = cw*1.6; // Normal o'lcham, yo'l bo'shligi bilan
+        // Moshina qiyshayishi - yo'l o'zgarishda
+        const tilt = (c.targetLane - c.lane) * 0.15; // Qiyshayish
+        ctx.save(); ctx.translate(cx, cy - ch*0.3); ctx.rotate(tilt);
+        drawCar(0, 0, cw, ch, c.color, false, true); // isTraffic = true
+        ctx.restore();
+    });
+ 
+    // Moshina chayqalishi - og'irlik hissi
+    if (speed > 5) {
+        carShakeX = (Math.random() - 0.5) * 1.5 * (speed / MAX_SPEED);
+        carShakeY = (Math.random() - 0.5) * 0.8 * (speed / MAX_SPEED);
+    } else {
+        carShakeX *= 0.9; carShakeY *= 0.9;
+    }
+    
+    // Moshina ekran pastida - juda kichikroq
+    const carZ = 0.98;
+    const px = lX(playerLane, carZ) + carShakeX, py = rY(carZ) - 20 + carShakeY;
+    const pw = rW(carZ)/LANES*0.42, ph = pw*1.6; // Normal o'lcham, yo'l bo'shligi bilan
+    ctx.save(); ctx.translate(px, py); ctx.rotate(carRot * Math.PI/180);
+    drawCar(0, 0, pw, ph, '#f22', keys['ArrowDown'], false); // isTraffic = false
+    ctx.restore();
+ 
+    let m = Math.floor(gameTime/60), s = Math.floor(gameTime%60);
+    document.getElementById('timer').textContent = `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+    
+    requestAnimationFrame(loop);
+}
+ 
+document.getElementById('start-btn').addEventListener('click', () => {
+    running = true; distance = 0; score = 0; speed = 0; traffic = []; gameTime = 0; lastTS = null;
+    document.getElementById('start-scr').style.display = 'none';
+    document.getElementById('over-scr').style.display = 'none';
+    initEngineSound();
+    requestAnimationFrame(loop);
+});
+document.getElementById('restart-btn').onclick = () => location.reload();
+ 
+// Preview
+drawSky(); drawMountains(); drawGrass(); drawRoad(); drawTrees();
+</script>
+</body>
+</html>
